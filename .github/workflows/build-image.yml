@@ -27,7 +27,7 @@ jobs:
       kas: ${{ steps.load.outputs.kas }}
       image: ${{ steps.load.outputs.image }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: load
         run: |
           set -a; source versions.env; set +a
@@ -47,11 +47,11 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name != 'pull_request'
         with:
           registry: ${{ env.REGISTRY }}
@@ -59,7 +59,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ needs.versions.outputs.image }}
           tags: |
@@ -69,7 +69,7 @@ jobs:
 
       # Build and load locally first; push only after the tests below pass.
       - name: Build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -90,23 +90,34 @@ jobs:
             command -v kas     >/dev/null || { echo "FAIL: kas not on PATH"; exit 1; }
             command -v python3 >/dev/null || { echo "FAIL: no python3"; exit 1; }
             command -v git     >/dev/null || { echo "FAIL: no git"; exit 1; }
+            for t in repo curl git-lfs; do
+              command -v $t >/dev/null || { echo "FAIL: no $t"; exit 1; }
+            done
             kas --version
             python3 --version
             git --version
+            git lfs version
             locale | grep -q "LANG=en_US.UTF-8" || { echo "FAIL: locale"; exit 1; }
             [ -w /workdir ] || { echo "FAIL: /workdir not writable"; exit 1; }
             ls --version | grep -q "GNU coreutils" || { echo "FAIL: not GNU coreutils"; exit 1; }
+            for h in github.com gitlab.com bitbucket.org ssh.bitbucket.org; do
+              ssh-keygen -F "$h" -f /etc/ssh/ssh_known_hosts >/dev/null || { echo "FAIL: no host key for $h"; exit 1; }
+            done
             echo "OK"
           '
 
       - name: UID remap test
         run: |
-          docker run --rm -u 0:0 -e YOCTO_UID=1234 -e YOCTO_GID=1234 "$TEST_TAG" -c '
+          docker run --rm -u 0:0 -e YOCTO_UID=1234 -e YOCTO_GID=1234 -e YOCTO_GROUPS="4321 0 5" "$TEST_TAG" -c '
             set -euo pipefail
             [ "$(id -u)" = 1234 ] && [ "$(id -g)" = 1234 ] || { echo "FAIL: uid/gid $(id -u):$(id -g)"; exit 1; }
             [ "$(id -un)" = yocto ] || { echo "FAIL: no passwd entry"; exit 1; }
             [ "$HOME" = /home/yocto ] && [ -w "$HOME" ] || { echo "FAIL: HOME"; exit 1; }
             sudo -n true || { echo "FAIL: sudo"; exit 1; }
+            id -G | tr " " "\n" | grep -qx 4321 || { echo "FAIL: new group not joined"; exit 1; }
+            id -G | tr " " "\n" | grep -qx 5 || { echo "FAIL: existing group not joined"; exit 1; }
+            ! id -G | tr " " "\n" | grep -qx 0 || { echo "FAIL: joined root group"; exit 1; }
+            [ "$(stat -c %u ~/.ssh)" = 1234 ] || { echo "FAIL: ~/.ssh not owned by user"; exit 1; }
             echo "OK"
           '
           if docker run --rm -u 0:0 -e YOCTO_UID=0 "$TEST_TAG" -c true; then
@@ -116,7 +127,7 @@ jobs:
       # Same inputs as the build step, so this is served from the build cache.
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true

@@ -47,9 +47,24 @@ if [ "$uid" != "$old_uid" ]; then
 fi
 
 # Fix ownership of the image's own files only. -xdev stops descent into bind
-# mounts but still visits the mount point itself, so prune the read-only ~/.ssh.
+# mounts but still visits the mount point itself, so prune ~/.ssh: it is
+# either the host's read-only ~/.ssh, or the image's dir with read-only host
+# files mounted inside. Only the latter needs (and allows) a chown.
 find /home/$USERNAME -xdev -path "/home/$USERNAME/.ssh" -prune -o \
   \( -uid "$old_uid" -o -gid "$old_gid" \) -exec chown -h "$uid:$gid" {} +
+chown "$uid:$gid" /home/$USERNAME/.ssh 2>/dev/null || true
+
+# Supplementary groups by host gid (devices passed in with yocto-shell -D/-P).
+# gids missing from the image get a placeholder group. Never root's group.
+for g in ${YOCTO_GROUPS:-}; do
+  case "$g" in ''|*[!0-9]*|0) continue ;; esac
+  name="$(getent group "$g" | cut -d: -f1)"
+  if [ -z "$name" ]; then
+    name="host$g"
+    groupadd -g "$g" "$name"
+  fi
+  usermod -aG "$name" $USERNAME
+done
 
 export HOME=/home/$USERNAME USER=$USERNAME LOGNAME=$USERNAME
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups /bin/bash "$@"

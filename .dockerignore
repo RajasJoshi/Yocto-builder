@@ -1,8 +1,4 @@
-.git
-.github
-build/
-tmp/
-downloads/
-sstate-cache/
-*.log
-README.md
+# The build only needs these; everything else stays out of the context.
+*
+!entrypoint.sh
+!ssh_known_hosts

@@ -27,20 +27,21 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       chrpath socat cpio python3 python3-pip python3-pexpect \
       xz-utils debianutils iputils-ping python3-git python3-jinja2 \
       python3-subunit zstd file locales libacl1 \
-      openssh-client \
+      openssh-client curl git-lfs \
       ca-certificates sudo vim less bzip2 rsync \
  && sed -i 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
  && locale-gen en_US.UTF-8
 
-# Not required by Yocto and may be missing or renamed on newer releases, so
-# install only where available. 25.10+ defaults to Rust uutils coreutils;
+# Not required by every Yocto release and may be missing or renamed on some
+# Ubuntu releases, so install only where available (python3-websockets is
+# used by newer bitbake's hash equivalence server). 25.10+ defaults to Rust uutils coreutils;
 # Yocto's host tools are tested against GNU coreutils, so switch back. The
 # two conflict and uutils is essential: apt 3's solver won't drop it on its
 # own, so remove it explicitly in the same transaction (trailing '-').
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && PKGS="" \
- && for p in lsb-release python3-newt; do \
+ && for p in lsb-release python3-newt python3-websockets; do \
       if apt-cache show "$p" >/dev/null 2>&1; then PKGS="$PKGS $p"; fi; \
     done \
  && if [ -n "$PKGS" ]; then apt-get install -y --no-install-recommends $PKGS; fi \
@@ -98,16 +99,26 @@ RUN PY_MINOR=$(python3 -c 'import sys; print(sys.version_info.minor)'); \
  && mkdir -p /usr/share/doc/kas \
  && python3 -m pip freeze > /usr/share/doc/kas/pip-freeze.txt
 
+# Google's repo tool, for BSPs checked out from a repo manifest (NXP and
+# similar). This is the launcher; `repo init` fetches repo itself and checks
+# its signature.
+RUN curl -fsSL --retry 5 https://storage.googleapis.com/git-repo-downloads/repo \
+      -o /usr/local/bin/repo \
+ && head -n1 /usr/local/bin/repo | grep -q python \
+ && chmod 0755 /usr/local/bin/repo
+
 # Fallback identity for bitbake/devtool commits; yocto-shell overrides it
 # with the host user's git identity when one is configured.
 RUN git config --system user.name "kas" \
- && git config --system user.email "kas@container"
+ && git config --system user.email "kas@container" \
+ && git lfs install --system
 
 RUN groupadd -g $GID $USERNAME \
  && useradd -m -u $UID -g $GID -s /bin/bash $USERNAME \
  && echo "$USERNAME:$PASSWORD" | chpasswd \
  && echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/$USERNAME \
  && chmod 0440 /etc/sudoers.d/$USERNAME \
+ && install -d -m 0700 -o $UID -g $GID /home/$USERNAME/.ssh \
  && mkdir -p /workdir /downloads /sstate \
  && chown $UID:$GID /workdir /downloads /sstate
 
@@ -116,6 +127,9 @@ LABEL org.opencontainers.image.description="Yocto build environment (Ubuntu ${UB
 LABEL org.opencontainers.image.licenses="MIT"
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Pinned host keys for GitHub/GitLab/Bitbucket: bitbake fetches can't answer
+# the "trust this host?" prompt, and the host's ssh files are mounted read-only.
+COPY --chmod=0644 ssh_known_hosts /etc/ssh/ssh_known_hosts
 
 USER $USERNAME
 WORKDIR /workdir

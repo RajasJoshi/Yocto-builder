@@ -25,25 +25,60 @@ IMAGE="${YOCTO_IMAGE:-ghcr.io/rajasjoshi/yocto-builder}"
 VERSION="${YOCTO_UBUNTU:-${DEFAULT_UBUNTU:-22.04}}"
 WORKDIR="${YOCTO_WORKDIR:-$PWD}"
 CACHE="${YOCTO_CACHE:-$USER_HOME/.yocto-cache}"
-PULL=0
+PULL="${YOCTO_PULL:-always}"
+SSH_MODE="${YOCTO_SSH:-auto}"
+LOCAL_CACHE=0
+CHECK=0
+BUILD=0
+CPUS=""
+PRIVILEGED=0
+DEVICES=()
+EXTRA_ARGS=()
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [-u VERSION] [-w DIR] [-c DIR] [-p]
+Usage: $(basename "$0") [-u VERSION] [-w DIR] [-c DIR | -l] [-n | -b] [-k]
+         [-s auto|keys|none] [-v SRC:DST[:ro]]... [-e VAR[=VALUE]]...
+         [-E FILE] [-C CPUS] [-D DEVICE]... [-P]
 
   -u VERSION   Ubuntu version (default: $VERSION)
   -w DIR       Work directory mounted at /workdir (default: cwd)
-  -c DIR       Cache dir for downloads/sstate (default: \$HOME/.yocto-cache)
-  -p           Pull latest image before running
+  -c DIR       Shared cache dir for downloads/sstate (default: \$HOME/.yocto-cache)
+  -l           Use the project's own DL_DIR/SSTATE_DIR (e.g. build/downloads)
+               instead of the shared cache, so host and container builds
+               reuse the same downloads
+  -n           Don't pull; use the local image (pulled only if missing)
+  -b           Build the image from the Dockerfile next to this script and
+               use it instead of the published one (for testing changes)
+  -s MODE      SSH passthrough (default: auto, see below)
+  -v SRC:DST   Extra bind mount, as for docker run -v (repeatable)
+  -e VAR[=VAL] Extra environment variable, as for docker run -e (repeatable)
+  -E FILE      Read environment variables from FILE (docker --env-file)
+  -C CPUS      Limit the container to CPUS cores, e.g. 8 or 6.5, to keep
+               the desktop usable during big builds
+  -D DEVICE    Pass a host device in, e.g. /dev/ttyUSB0, /dev/sdb or
+               /dev/net/tun (repeatable; HOST:CONTAINER also works). The
+               container user joins the device's group.
+  -P           Privileged: full access to the host and all of /dev, including
+               devices plugged in later. Only for flashing, loop mounts,
+               runqemu tap networking and the like; builds don't need it
+  -k           Check ssh setup (agent, keys, host keys for the git hosts
+               used by recipes in the work dir) and exit
   -h           Show this help
 
-Env overrides: YOCTO_IMAGE, YOCTO_UBUNTU, YOCTO_WORKDIR, YOCTO_CACHE
+Env overrides: YOCTO_IMAGE, YOCTO_UBUNTU, YOCTO_WORKDIR, YOCTO_CACHE,
+  YOCTO_PULL (always|missing|never, default: always), YOCTO_SSH
 
-SSH: if \$HOME/.ssh exists it is mounted read-only at /home/yocto/.ssh
-(gives the container your keys, known_hosts, and config). If an ssh-agent
-is running (\$SSH_AUTH_SOCK set), it is forwarded too — needed for
-passphrase-protected keys used by non-interactive bitbake fetches. Under
-sudo, run with --preserve-env=SSH_AUTH_SOCK to keep the agent.
+SSH: a running ssh-agent is found automatically (\$SSH_AUTH_SOCK, the
+systemd user agent, or ~/.ssh/agent/) and forwarded, also under sudo.
+  auto  If the agent holds keys, only ~/.ssh/config, config.d, known_hosts
+        and *.pub are mounted (read-only): private key files stay on the
+        host. Otherwise all of ~/.ssh is mounted read-only.
+  keys  Always mount all of ~/.ssh read-only (e.g. a host needs a key that
+        isn't loaded in the agent).
+  none  No ~/.ssh and no agent.
+The image already trusts the host keys of github.com, gitlab.com and
+bitbucket.org.
 
 Git: your global user.name/user.email are passed in for commits.
 
@@ -53,15 +88,37 @@ automatically when set.
 Examples:
   $(basename "$0") -u 24.04
   $(basename "$0") -w ~/projects/bsp -u 20.04
+  $(basename "$0") -w ~/projects/bsp -k
+  $(basename "$0") -v /srv/nfs:/deploy -C 8
+  $(basename "$0") -D /dev/ttyUSB0
 EOF
 }
 
-while getopts ":u:w:c:ph" opt; do
+# Absolute path for the source of a bind mount given relative to cwd.
+abs_mount() {
+  local src="${1%%:*}" rest=""
+  [[ "$1" == *:* ]] && rest=":${1#*:}"
+  [[ "$src" != /* && -e "$src" ]] && src="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+  echo "$src$rest"
+}
+
+while getopts ":u:w:c:nlkbs:v:e:E:C:D:Ph" opt; do
   case "$opt" in
     u) VERSION="$OPTARG" ;;
     w) WORKDIR="$OPTARG" ;;
     c) CACHE="$OPTARG" ;;
-    p) PULL=1 ;;
+    n) PULL=missing ;;
+    l) LOCAL_CACHE=1 ;;
+    k) CHECK=1 ;;
+    b) BUILD=1 ;;
+    s) SSH_MODE="$OPTARG" ;;
+    v) EXTRA_ARGS+=(-v "$(abs_mount "$OPTARG")") ;;
+    e) EXTRA_ARGS+=(-e "$OPTARG") ;;
+    E) [[ -r "$OPTARG" ]] || { echo "Error: env file not readable: $OPTARG" >&2; exit 1; }
+       EXTRA_ARGS+=(--env-file "$OPTARG") ;;
+    C) CPUS="$OPTARG" ;;
+    D) DEVICES+=("$OPTARG") ;;
+    P) PRIVILEGED=1 ;;
     h) usage; exit 0 ;;
     :) echo "Error: -$OPTARG requires an argument" >&2; exit 1 ;;
     \?) echo "Error: unknown option -$OPTARG" >&2; usage >&2; exit 1 ;;
@@ -69,18 +126,80 @@ while getopts ":u:w:c:ph" opt; do
 done
 shift $((OPTIND - 1))
 [[ $# -eq 0 ]] || { echo "Error: unexpected argument: $1" >&2; usage >&2; exit 1; }
+case "$SSH_MODE" in
+  auto|keys|none) ;;
+  *) echo "Error: ssh mode must be auto, keys or none" >&2; exit 1 ;;
+esac
+[[ -z "$CPUS" ]] || EXTRA_ARGS+=(--cpus "$CPUS")
+
+# Groups for the container user (YOCTO_GROUPS, gids), so devices are usable
+# without sudo. setpriv --init-groups would drop docker's --group-add, so the
+# entrypoint adds them to the user instead.
+DEV_GROUPS=()
+for d in "${DEVICES[@]}"; do
+  host="${d%%:*}"
+  [[ -b "$host" || -c "$host" ]] || { echo "Error: not a device: $host" >&2; exit 1; }
+  EXTRA_ARGS+=(--device "$d")
+  DEV_GROUPS+=("$(stat -L -c %g "$host")")
+done
+if [[ $PRIVILEGED -eq 1 ]]; then
+  echo "Note: privileged mode: the container has full access to the host and its devices." >&2
+  EXTRA_ARGS+=(--privileged -v /dev:/dev)
+  # Same device access as on the host: the host user's own groups.
+  read -ra HOST_GROUPS <<<"$(id -G "$(getent passwd "$RUN_UID" | cut -d: -f1)")"
+  DEV_GROUPS+=("${HOST_GROUPS[@]}")
+fi
 
 command -v docker >/dev/null || { echo "Error: docker not found" >&2; exit 1; }
 [[ -d "$WORKDIR" ]] || { echo "Error: work dir not found: $WORKDIR" >&2; exit 1; }
 WORKDIR="$(cd "$WORKDIR" && pwd)"
 
-mkdir -p "$CACHE/downloads" "$CACHE/sstate"
-CACHE="$(cd "$CACHE" && pwd)"
-# Dirs created under sudo are root-owned; hand them to the container user.
-[[ $(id -u) -eq 0 ]] && chown "$RUN_UID:$RUN_GID" "$CACHE" "$CACHE/downloads" "$CACHE/sstate"
+# Vars bitbake keeps from the environment. Don't also set the pre-kirkstone
+# name BB_ENV_EXTRAWHITE: kirkstone+ bitbake errors out if it is set.
+BB_PASSTHROUGH="http_proxy https_proxy ftp_proxy no_proxy"
+CACHE_ARGS=()
+if [[ $LOCAL_CACHE -eq 0 ]]; then
+  mkdir -p "$CACHE/downloads" "$CACHE/sstate"
+  CACHE="$(cd "$CACHE" && pwd)"
+  # Dirs created under sudo are root-owned; hand them to the container user.
+  [[ $(id -u) -eq 0 ]] && chown "$RUN_UID:$RUN_GID" "$CACHE" "$CACHE/downloads" "$CACHE/sstate"
+  CACHE_ARGS+=(-v "$CACHE/downloads:/downloads" -v "$CACHE/sstate:/sstate"
+               -e DL_DIR=/downloads -e SSTATE_DIR=/sstate)
+  BB_PASSTHROUGH="DL_DIR SSTATE_DIR $BB_PASSTHROUGH"
+fi
 
 TAG="$IMAGE:ubuntu-$VERSION"
-[[ $PULL -eq 1 ]] && docker pull "$TAG"
+case "$PULL" in
+  always|missing|never) ;;
+  *) echo "Error: YOCTO_PULL must be always, missing or never" >&2; exit 1 ;;
+esac
+
+if [[ $BUILD -eq 1 ]]; then
+  [[ -f "$SCRIPT_DIR/Dockerfile" ]] || { echo "Error: no Dockerfile in $SCRIPT_DIR" >&2; exit 1; }
+  TAG="yocto-builder:local-ubuntu-$VERSION"
+  PULL=never
+  # Rebuilt on every -b run; unchanged layers come from the build cache.
+  DOCKER_BUILDKIT=1 docker build \
+    --build-arg UBUNTU_VERSION="$VERSION" \
+    ${KAS_VERSION:+--build-arg KAS_VERSION="$KAS_VERSION"} \
+    -t "$TAG" "$SCRIPT_DIR" >&2
+fi
+
+# Docker before 20.10.10 blocks the clone3 syscall in its default seccomp
+# profile, and glibc 2.34+ (Ubuntu 22.04 and newer) uses it to create threads,
+# so tools fail at random with "Operation not permitted". Older hosts (e.g.
+# Ubuntu 20.04's docker.io) hit this; lift the filter there.
+case "$VERSION" in
+  18.04|20.04) ;;
+  *)
+    DOCKER_VER="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+    if [[ "$DOCKER_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] &&
+       [[ "$(printf '%s\n' "${BASH_REMATCH[0]}" 20.10.10 | sort -V | head -n1)" != 20.10.10 ]]; then
+      echo "Note: Docker $DOCKER_VER is older than 20.10.10; running with seccomp=unconfined" >&2
+      echo "  so Ubuntu $VERSION's glibc works. Upgrading Docker avoids this." >&2
+      EXTRA_ARGS+=(--security-opt seccomp=unconfined)
+    fi ;;
+esac
 
 PROXY_ARGS=()
 for v in http_proxy https_proxy ftp_proxy no_proxy \
@@ -89,14 +208,70 @@ for v in http_proxy https_proxy ftp_proxy no_proxy \
 done
 
 SSH_ARGS=()
-if [[ -d "$USER_HOME/.ssh" ]]; then
-  SSH_ARGS+=(-v "$USER_HOME/.ssh:/home/yocto/.ssh:ro")
-fi
-if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-  SSH_ARGS+=(-v "$SSH_AUTH_SOCK:/ssh-agent" -e SSH_AUTH_SOCK=/ssh-agent)
-elif [[ -n "${SUDO_UID:-}" ]]; then
-  echo "Warning: sudo dropped SSH_AUTH_SOCK; ssh-agent not forwarded." >&2
-  echo "  Use: sudo --preserve-env=SSH_AUTH_SOCK $0 ..." >&2
+
+# Exit status of `ssh-add -l`: 0 = agent has keys, 1 = agent but no keys,
+# 2 = can't connect. Echoes it so callers can rank candidates.
+agent_status() {
+  local rc=0
+  SSH_AUTH_SOCK="$1" timeout 5 ssh-add -l >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+
+# Find a live agent socket. sudo drops SSH_AUTH_SOCK, and an agent started in
+# another terminal isn't in this one's environment, so also look where agents
+# put their sockets: systemd's ssh-agent.socket, OpenSSH 10.1+'s
+# ~/.ssh/agent/ (newest first), GNOME/KDE keyrings, gpg-agent. Prefer an
+# agent that holds keys.
+find_agent() {
+  local run="/run/user/$RUN_UID" s fallback=""
+  local -a cands=("${SSH_AUTH_SOCK:-}" "$run/ssh-agent.socket")
+  mapfile -t -O "${#cands[@]}" cands < <(ls -1t "$USER_HOME"/.ssh/agent/s.* 2>/dev/null || true)
+  cands+=("$run/gcr/ssh" "$run/keyring/ssh" "$run/gnupg/S.gpg-agent.ssh")
+  for s in "${cands[@]}"; do
+    [[ -n "$s" && -S "$s" ]] || continue
+    command -v ssh-add >/dev/null || { echo "$s"; return; }
+    case "$(agent_status "$s")" in
+      0) echo "$s"; return ;;
+      1) [[ -n "$fallback" ]] || fallback="$s" ;;
+    esac
+  done
+  echo "$fallback"
+}
+
+# True if any private key in ~/.ssh needs a passphrase (so an agent matters).
+has_encrypted_key() {
+  local k
+  for k in "$USER_HOME"/.ssh/id_*; do
+    [[ -f "$k" && "$k" != *.pub ]] || continue
+    ssh-keygen -y -P "" -f "$k" >/dev/null 2>&1 || return 0
+  done
+  return 1
+}
+
+if [[ "$SSH_MODE" != none ]]; then
+  AGENT_SOCK="$(find_agent)"
+  AGENT_RC=2
+  if [[ -n "$AGENT_SOCK" ]]; then
+    SSH_ARGS+=(-v "$AGENT_SOCK:/ssh-agent" -e SSH_AUTH_SOCK=/ssh-agent)
+    AGENT_RC="$(agent_status "$AGENT_SOCK")"
+  fi
+  SSH_DIR="$USER_HOME/.ssh"
+  if [[ -d "$SSH_DIR" ]]; then
+    if [[ "$SSH_MODE" == auto && "$AGENT_RC" == 0 ]]; then
+      # The agent signs for the container; mount only what ssh reads besides
+      # keys. *.pub lets IdentitiesOnly/IdentityFile pick the agent's key.
+      for f in "$SSH_DIR"/config "$SSH_DIR"/config.d "$SSH_DIR"/known_hosts \
+               "$SSH_DIR"/known_hosts2 "$SSH_DIR"/*.pub; do
+        [[ -e "$f" ]] && SSH_ARGS+=(-v "$f:/home/yocto/.ssh/$(basename "$f"):ro")
+      done
+    else
+      SSH_ARGS+=(-v "$SSH_DIR:/home/yocto/.ssh:ro")
+      if has_encrypted_key && [[ "$AGENT_RC" != 0 ]]; then
+        echo "Note: your ssh key has a passphrase but no ssh-agent holding it was found;" >&2
+        echo "  bitbake fetches over ssh will fail. Run ssh-add (start ssh-agent first if needed)." >&2
+      fi
+    fi
+  fi
 fi
 
 # Commit as the host user instead of the image's fallback "kas" identity.
@@ -111,25 +286,70 @@ fi
 TTY_ARGS=()
 [[ -t 0 && -t 1 ]] && TTY_ARGS+=(-it)
 
-# Vars bitbake keeps from the environment. Don't also set the pre-kirkstone
-# name BB_ENV_EXTRAWHITE: kirkstone+ bitbake errors out if it is set.
-BB_PASSTHROUGH="DL_DIR SSTATE_DIR http_proxy https_proxy ftp_proxy no_proxy"
+CMD_ARGS=()
+if [[ $CHECK -eq 1 ]]; then
+  # ssh hosts used by recipes: git/gitsm URLs with protocol=ssh, and ssh://
+  # URLs. Kept as [user@]host[:port]; entries with ${VARS} are skipped.
+  mapfile -t RECIPE_HOSTS < <(
+    { grep -rhoE '(git|gitsm)://[^ "]*protocol=ssh' "$WORKDIR" \
+        --include='*.bb' --include='*.bbappend' --include='*.inc' --include='*.conf' \
+        --exclude-dir=tmp --exclude-dir=downloads --exclude-dir=sstate-cache --exclude-dir=.git \
+        2>/dev/null | sed -E 's#^[a-z]+://([^/;]+).*#\1#'
+      grep -rhoE 'ssh://[^ "/;]+' "$WORKDIR" \
+        --include='*.bb' --include='*.bbappend' --include='*.inc' --include='*.conf' \
+        --exclude-dir=tmp --exclude-dir=downloads --exclude-dir=sstate-cache --exclude-dir=.git \
+        2>/dev/null | sed -E 's#^ssh://##'
+    } | grep -E '^([A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+(:[0-9]+)?$' | sort -u || true)
+  CHECK_HOSTS="${YOCTO_CHECK_HOSTS:-${RECIPE_HOSTS[*]:-git@github.com git@gitlab.com git@bitbucket.org}}"
+  TTY_ARGS=()
+  CMD_ARGS=(-c '
+    fail=0
+    echo "ssh-agent:"
+    if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+      ssh-add -l 2>&1 | sed "s/^/  /"
+      [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
+    else
+      echo "  not forwarded (no running agent found on the host)"
+    fi
+    echo "~/.ssh:"
+    if [ -d ~/.ssh ]; then echo "  $(ls ~/.ssh | tr "
+" " ")"; else echo "  not mounted"; fi
+    echo "hosts:"
+    for spec in $CHECK_HOSTS; do
+      case "$spec" in *@*) dest="$spec" ;; *) dest="git@$spec" ;; esac
+      port=22
+      case "$dest" in *:*) port="${dest##*:}"; dest="${dest%:*}" ;; esac
+      out="$(timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" -T "$dest" </dev/null 2>&1)"
+      case "$out" in
+        *"Host key verification failed"*)
+          echo "  FAIL $dest: host key not trusted; on the host run: ssh -p $port $dest (accept the key)"; fail=1 ;;
+        *"Permission denied"*)
+          echo "  FAIL $dest: key rejected; add your public key to that account or check access"; fail=1 ;;
+        *"Could not resolve"*|*"timed out"*|*"Connection refused"*|*"No route"*)
+          echo "  FAIL $dest: cannot connect (port $port)"; fail=1 ;;
+        *)
+          echo "  OK   $dest" ;;
+      esac
+    done
+    exit $fail
+  ')
+fi
 
 # Start as root so the entrypoint can remap 'yocto' to RUN_UID:RUN_GID; it
 # drops privileges before starting the shell.
 # --init: tini as PID 1 forwards signals and reaps orphans from bitbake.
-exec docker run --rm --init "${TTY_ARGS[@]}" \
+exec docker run --rm --init --pull "$PULL" "${TTY_ARGS[@]}" \
   -u 0:0 \
   -e YOCTO_UID="$RUN_UID" \
   -e YOCTO_GID="$RUN_GID" \
+  -e YOCTO_GROUPS="${DEV_GROUPS[*]}" \
   -v "$WORKDIR:/workdir" \
-  -v "$CACHE/downloads:/downloads" \
-  -v "$CACHE/sstate:/sstate" \
-  -e DL_DIR=/downloads \
-  -e SSTATE_DIR=/sstate \
+  "${CACHE_ARGS[@]}" \
   -e BB_ENV_PASSTHROUGH_ADDITIONS="$BB_PASSTHROUGH" \
   "${PROXY_ARGS[@]}" \
   "${SSH_ARGS[@]}" \
   "${GIT_ARGS[@]}" \
+  "${EXTRA_ARGS[@]}" \
+  -e CHECK_HOSTS="${CHECK_HOSTS:-}" \
   -w /workdir \
-  "$TAG"
+  "$TAG" "${CMD_ARGS[@]}"
